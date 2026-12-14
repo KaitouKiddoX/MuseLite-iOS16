@@ -1,0 +1,102 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional, e.g. v1.0.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16.4 (iOS 18 SDK, closer to iOS 16 era)
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Restore app icon (stored as base64 text)
+        run: |
+          base64 -D -i MuseLite/Assets.xcassets/AppIcon.appiconset/icon-1024.png.b64 \
+            -o MuseLite/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          ls -lh MuseLite/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Verify deployment target
+        run: |
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" MuseLite/Info.plist 2>/dev/null || true
+          grep -n "IPHONEOS_DEPLOYMENT_TARGET" project.yml
+
+      - name: Archive (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project MuseLite.xcodeproj \
+            -scheme MuseLite \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/MuseLite.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO \
+            ONLY_ACTIVE_ARCH=NO \
+            archive | tee build.log | tail -80
+
+      - name: Package IPA
+        run: |
+          APP="$PWD/build/MuseLite.xcarchive/Products/Applications/Muse.app"
+          ls -la "$APP"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          # strip any leftover signature so Sideloadly/AltStore signs cleanly
+          rm -rf Payload/Muse.app/_CodeSignature
+          zip -qry MuseLite-unsigned.ipa Payload
+          ls -lh MuseLite-unsigned.ipa
+          shasum -a 256 MuseLite-unsigned.ipa | tee checksum.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuseLite-unsigned-ipa
+          path: |
+            MuseLite-unsigned.ipa
+            checksum.txt
+
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="build-$(date +%Y%m%d-%H%M)"; fi
+          gh release create "$TAG" MuseLite-unsigned.ipa checksum.txt \
+            --title "MuseLite $TAG" \
+            --notes "Unsigned IPA. Install with Sideloadly / AltStore / TrollStore-compatible signer." \
+            --latest || gh release upload "$TAG" MuseLite-unsigned.ipa checksum.txt --clobber

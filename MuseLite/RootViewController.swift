@@ -1,0 +1,1221 @@
+import UIKit
+import WebKit
+import SafariServices
+import AVFoundation
+import PhotosUI
+import UniformTypeIdentifiers
+
+/// Full-screen WKWebView shell around https://muse.ai
+/// Persistent cookie store -> you log in once, session survives relaunch.
+final class RootViewController: UIViewController {
+
+    private static let homeURL = URL(string: "https://muse.ai/")!
+
+    fileprivate static func isMuseHost(_ host: String) -> Bool {
+        host == "muse.ai" || host.hasSuffix(".muse.ai")
+    }
+    private static let safariUA = "Version/17.0 Mobile/15E148 Safari/604.1"
+
+    private var webView: WKWebView!
+    private let progressBar = UIProgressView(progressViewStyle: .bar)
+    private let refreshControl = UIRefreshControl()
+    private var progressObservation: NSKeyValueObservation?
+    private var errorView: UIView?
+    private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+    private var downloadObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(white: 0.99, alpha: 1)
+        configureWebView()
+        configureChrome()
+        loadHome()
+    }
+
+    // MARK: - Setup
+
+    private func configureWebView() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()            // persist login
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.allowsInlineMediaPlayback = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+
+        let controller = WKUserContentController()
+        let meta = "var m=document.querySelector('meta[name=viewport]');"
+            + "if(m){m.setAttribute('content','width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover');}"
+        controller.addUserScript(WKUserScript(source: meta,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
+        // Keyboard return key shows "发送" (send) instead of "换行" (newline).
+        // Label only: enterkeyhint attribute, no key handling changes.
+        let enterKey = """
+        (function(){
+          var sel='textarea,[contenteditable="true"],[contenteditable=""],input[type="text"],input[type="search"]';
+          function apply(root){
+            if(root.querySelectorAll){root.querySelectorAll(sel).forEach(function(el){
+              if(el.getAttribute('enterkeyhint')!=='send'){el.setAttribute('enterkeyhint','send');}
+            });}
+          }
+          apply(document);
+          var pending=false;
+          var obs=new MutationObserver(function(){
+            if(pending){return;} pending=true;
+            setTimeout(function(){pending=false;apply(document);},300);
+          });
+          obs.observe(document.documentElement,{childList:true,subtree:true});
+          document.addEventListener('focusin',function(e){
+            var t=e.target;
+            if(t&&t.matches&&t.matches(sel)){t.setAttribute('enterkeyhint','send');}
+          },true);
+        })();
+        """
+        controller.addUserScript(WKUserScript(source: enterKey,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
+        // Partial text selection + no double long-press menu.
+        // muse.ai disables user-select, so long-press only offers
+        // whole-message copy; and its own long-press menu (reactions /
+        // 回复 / 复制 / 共享页面) pops up over the native selection
+        // handles, covering the system copy menu.
+        // Fix, scoped strictly to message bubbles:
+        //  1. CSS re-enables selection on text elements only.
+        //  2. Capture-phase pointerdown/touchstart inside a bubble
+        //     stopPropagation (never preventDefault), so the page's
+        //     long-press timer never starts, while native selection
+        //     and scrolling still work. Click is a separate event and
+        //     is untouched, so taps inside bubbles keep working.
+        //  3. Fallback: if the page menu still appears, hide it --
+        //     matched as a fixed/absolute overlay containing the
+        //     exact 回复/复制/共享页面 rows, never a static bubble.
+        // Bubble detection is deliberately conservative and chrome
+        // (bottom nav, sidebar drawer, header, composer, dialogs,
+        // menus, buttons, links, inputs) is excluded first: an
+        // earlier version stopped touch propagation for every plain
+        // div/span and killed bottom-nav/sidebar taps, whose rows
+        // are plain divs with page-level pointer handlers. Anything
+        // not positively identified as a bubble is left alone.
+        let selectable = """
+        (function(){
+          if(document.getElementById('muselite-selectable')){return;}
+          var s=document.createElement('style');
+          s.id='muselite-selectable';
+          s.textContent=
+            'p,span,li,code,pre,blockquote,td,th,h1,h2,h3,h4,h5,h6{'
+            +'-webkit-user-select:text !important;user-select:text !important;'
+            +'-webkit-touch-callout:default !important;}'
+            +'button,input,textarea,select,a,[role="button"],[role="link"],'
+            +'[role="menu"],[role="menuitem"],[role="dialog"],[role="tab"],'
+            +'[role="listbox"],[role="option"],[tabindex],nav,header,footer,aside{'
+            +'-webkit-user-select:none !important;user-select:none !important;'
+            +'-webkit-touch-callout:none !important;}';
+          (document.head||document.documentElement).appendChild(s);
+          var interactive='a,button,input,textarea,select,label,img,video,svg,'
+            +'[role="button"],[role="link"],[role="menu"],[role="menuitem"],'
+            +'[role="dialog"],[role="tab"],[role="listbox"],[role="option"],'
+            +'[contenteditable="true"],[contenteditable=""]';
+          var chromeSel='nav,header,footer,aside,[role="navigation"],'
+            +'[role="banner"],[role="contentinfo"],[role="complementary"],'
+            +'[role="dialog"],[role="menu"],[role="tablist"]';
+          // App chrome by structure, whatever the markup: bottom tab
+          // bar / composer (short, full-width, flush with viewport
+          // bottom), top bar, sidebar drawer (tall, partial-width,
+          // flush left), and any fixed/sticky overlay that is not a
+          // full-screen app root.
+          function inChrome(el){
+            if(el.closest&&el.closest(chromeSel)){return true;}
+            var vw=window.innerWidth, vh=window.innerHeight;
+            var n=el, depth=0;
+            while(n&&n!==document.body&&n!==document.documentElement&&depth<14){
+              var cs=getComputedStyle(n), r=n.getBoundingClientRect();
+              if(r.width>=vw*0.9&&r.height>=28&&r.height<=120
+                 &&Math.abs(r.bottom-vh)<=6){return true;}
+              if(r.width>=vw*0.9&&r.height>=28&&r.height<=120
+                 &&r.top<=6){return true;}
+              if(r.left<=6&&r.width>=vw*0.55&&r.width<=vw*0.93
+                 &&r.height>=vh*0.85){return true;}
+              if(cs.position==='fixed'
+                 &&!(r.width>=vw*0.98&&r.height>=vh*0.98)){return true;}
+              if(cs.position==='sticky'&&r.height<=160){return true;}
+              if(r.height<=200&&n.querySelector
+                 &&n.querySelector('textarea,input,[contenteditable="true"]')
+                 &&n!==el){return true;}
+              n=n.parentElement; depth++;
+            }
+            return false;
+          }
+          // Positive bubble identification only: a class/id/testid
+          // naming it a message, or a rounded, filled, static/
+          // relative box of bubble proportions holding text.
+          function bubbleOf(t){
+            if(!t||!t.closest||t===document.body){return null;}
+            if(t.closest(interactive)){return null;}
+            if(inChrome(t)){return null;}
+            var vw=window.innerWidth, vh=window.innerHeight;
+            var el=t, depth=0;
+            while(el&&el!==document.body&&depth<10){
+              var cls='';
+              if(el.className){
+                cls=(typeof el.className==='string')?el.className
+                  :(el.className.baseVal||'');
+              }
+              var name=cls+' '+(el.id||'')+' '
+                +(el.getAttribute?(el.getAttribute('data-testid')||''):'')+' '
+                +(el.getAttribute?(el.getAttribute('data-role')||''):'');
+              if(/message|bubble|prose|markdown|chat[-_]?(item|turn|message)/i
+                   .test(name)){return el;}
+              var cs=getComputedStyle(el), r=el.getBoundingClientRect();
+              var radius=parseFloat(cs.borderTopLeftRadius)||0;
+              var bg=cs.backgroundColor;
+              var hasBg=bg&&bg!=='transparent'&&bg!=='rgba(0, 0, 0, 0)';
+              var text=(el.textContent||'').trim();
+              if(radius>=10&&hasBg&&text.length>=2
+                 &&r.width>=vw*0.12&&r.width<=vw*0.97
+                 &&r.height>=28&&r.height<=vh*0.75
+                 &&(cs.position==='static'||cs.position==='relative')
+                 &&el.querySelector('p,span,li,code,pre,blockquote,'
+                   +'h1,h2,h3,h4,h5,h6,td,th')
+                 &&!el.querySelector('textarea,input,[contenteditable="true"]')){
+                return el;
+              }
+              el=el.parentElement; depth++;
+            }
+            return null;
+          }
+          function onPress(e){
+            if(bubbleOf(e.target)){
+              e.stopPropagation();
+              e.stopImmediatePropagation();
+            }
+          }
+          document.addEventListener('pointerdown',onPress,true);
+          document.addEventListener('touchstart',onPress,
+            {capture:true,passive:true});
+          document.addEventListener('contextmenu',function(e){
+            var t=e.target;
+            if(t&&t.closest&&t.closest(interactive)){return;}
+            if(inChrome(t)){return;}
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+          },true);
+          // Fallback menu hider. The page menu is an overlay card
+          // with exact-label rows; a message merely discussing
+          // 回复/复制/共享页面 is static and never matches.
+          var labelSets=[['回复','复制','共享页面'],
+                         ['Reply','Copy','Share page']];
+          function hasExactLabels(el,set){
+            var leaves=el.querySelectorAll('*'), found={};
+            for(var i=0;i<leaves.length;i++){
+              var txt=(leaves[i].textContent||'').trim();
+              if(set.indexOf(txt)>=0){found[txt]=true;}
+            }
+            return set.every(function(x){return found[x];});
+          }
+          function hidePageMenu(){
+            if(!document.body){return;}
+            var walker=document.createTreeWalker(
+              document.body,NodeFilter.SHOW_TEXT);
+            var node;
+            while((node=walker.nextNode())){
+              var txt=node.nodeValue||'';
+              if(txt.indexOf('共享页面')<0
+                 &&txt.indexOf('Share page')<0){continue;}
+              var el=node.parentElement, depth=0;
+              while(el&&el!==document.body&&depth<8){
+                var cs=getComputedStyle(el);
+                var r=el.getBoundingClientRect();
+                var overlay=cs.position==='fixed'
+                  ||cs.position==='absolute';
+                if(overlay&&r.width>0&&r.width<=window.innerWidth*0.95
+                   &&r.height>0&&r.height<=window.innerHeight*0.7
+                   &&labelSets.some(function(set){
+                       return hasExactLabels(el,set);})){
+                  el.style.setProperty('display','none','important');
+                  return;
+                }
+                el=el.parentElement; depth++;
+              }
+            }
+          }
+          setInterval(hidePageMenu,400);
+        })();
+        """
+        controller.addUserScript(WKUserScript(source: selectable,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
+        // Hide the bottom tab bar while the keyboard is up or a space
+        // (web artifact) is open. With the keyboard it otherwise sits
+        // between the composer and the keyboard wasting space; with a
+        // space open it overlays the space's own bottom action bar
+        // (every space, not just ones patched individually), because
+        // the space frame extends behind the tab bar. The space has
+        // its own header close button, so the tab bar is redundant
+        // while it is open and comes back when it closes.
+        // No stable selector is known, so candidates are matched by
+        // structure: fixed/absolute, full-width, short, flush with the
+        // bottom of the viewport, several tappable children, and no
+        // text input inside (that would be the composer itself).
+        // Hiding the bar alone left a blank strip: its outer wrapper
+        // still occupied height, the page kept bottom padding reserved
+        // for the bar, and the composer stayed parked above the gap.
+        // So also collapse the wrapper chain, trim that bottom
+        // padding/margin, and shift the composer down into the freed
+        // space; everything is recorded and restored when the
+        // keyboard goes away.
+        let hideNav = """
+        (function(){
+          var records=[];   // {el, prop, value, priority}
+          var applied=false;
+          function isEditable(el){
+            return el&&(el.tagName==='TEXTAREA'||el.tagName==='INPUT'
+              ||el.isContentEditable);
+          }
+          function setStyle(el,prop,value){
+            for(var i=0;i<records.length;i++){
+              if(records[i].el===el&&records[i].prop===prop){return;}
+            }
+            records.push({el:el,prop:prop,
+              value:el.style.getPropertyValue(prop),
+              priority:el.style.getPropertyPriority(prop)});
+            el.style.setProperty(prop,value,'important');
+          }
+          function restoreAll(){
+            records.forEach(function(r){
+              if(r.value){r.el.style.setProperty(r.prop,r.value,r.priority);}
+              else{r.el.style.removeProperty(r.prop);}
+            });
+            records=[]; applied=false;
+          }
+          function candidates(){
+            var out=[], vh=window.innerHeight, vw=window.innerWidth;
+            var all=document.body?document.body.querySelectorAll('*'):[];
+            for(var i=0;i<all.length;i++){
+              var el=all[i], cs=getComputedStyle(el);
+              if(cs.position!=='fixed'&&cs.position!=='absolute'){continue;}
+              if(cs.display==='none'||cs.visibility==='hidden'){continue;}
+              var r=el.getBoundingClientRect();
+              if(r.height<36||r.height>96){continue;}
+              if(r.width<vw*0.8){continue;}
+              if(Math.abs(r.bottom-vh)>4){continue;}
+              if(el.querySelector('textarea,input,[contenteditable]')){continue;}
+              var taps=el.querySelectorAll('a,button,[role="button"],svg');
+              if(taps.length<3){continue;}
+              out.push(el);
+            }
+            return out;
+          }
+          // Highest ancestor that is still just the tab-bar wrapper:
+          // flush with the viewport bottom, short, and containing no
+          // text input (so never the composer or the page itself).
+          function wrapperOf(el){
+            var vh=window.innerHeight, top=el;
+            var p=el.parentElement;
+            while(p&&p!==document.body&&p!==document.documentElement){
+              var r=p.getBoundingClientRect();
+              if(Math.abs(r.bottom-vh)>4||r.height>180){break;}
+              if(p.querySelector('textarea,input,[contenteditable]')){break;}
+              top=p; p=p.parentElement;
+            }
+            return top;
+          }
+          function collapse(){
+            var vh=window.innerHeight, vw=window.innerWidth, freed=0;
+            candidates().forEach(function(el){
+              var w=wrapperOf(el);
+              freed=Math.max(freed,w.getBoundingClientRect().height);
+              setStyle(w,'display','none');
+            });
+            if(!freed){return;}
+            applied=true;
+            // Trim bottom padding/margin the page reserved for the
+            // bar: ancestors of the focused input, plus body/main.
+            var trim=[];
+            var ae=document.activeElement;
+            if(isEditable(ae)){
+              var n=ae;
+              while(n&&n!==document.documentElement){trim.push(n);n=n.parentElement;}
+            }
+            [document.body,document.querySelector('main')].forEach(function(el){
+              if(el&&trim.indexOf(el)<0){trim.push(el);}
+            });
+            trim.forEach(function(el){
+              var cs=getComputedStyle(el);
+              ['padding-bottom','margin-bottom'].forEach(function(prop){
+                var v=parseFloat(cs.getPropertyValue(prop))||0;
+                if(v>=freed*0.8){
+                  setStyle(el,prop,Math.max(0,v-freed)+'px');
+                }
+              });
+            });
+            // Shift the composer down into the freed space if it is
+            // parked exactly one bar-height above the viewport bottom.
+            if(isEditable(ae)){
+              var box=null, n2=ae;
+              while(n2&&n2!==document.body){
+                var r=n2.getBoundingClientRect();
+                var cs2=getComputedStyle(n2);
+                if(r.width>=vw*0.8&&r.height<=160
+                   &&Math.abs(r.bottom-(vh-freed))<=12
+                   &&(cs2.position==='fixed'||cs2.position==='absolute'
+                      ||cs2.position==='sticky')){
+                  box=n2; break;
+                }
+                n2=n2.parentElement;
+              }
+              if(box){
+                var csb=getComputedStyle(box);
+                var bottom=parseFloat(csb.bottom);
+                if(!isNaN(bottom)&&bottom>0){
+                  setStyle(box,'bottom',Math.max(0,bottom-freed)+'px');
+                }else{
+                  var t=csb.transform;
+                  setStyle(box,'transform',
+                    (t&&t!=='none'?t+' ':'')+'translateY('+freed+'px)');
+                }
+              }
+            }
+          }
+          function setHidden(on){
+            if(on){if(!applied){collapse();}}
+            else if(applied||records.length){restoreAll();}
+          }
+          function keyboardUp(){
+            if(isEditable(document.activeElement)){return true;}
+            var vv=window.visualViewport;
+            return !!(vv&&vv.height<window.innerHeight*0.75);
+          }
+          // A space open in the shell: a near-full-width frame (the
+          // artifact iframe) covering most of the viewport height
+          // under the shell header, or a large modal/dialog overlay
+          // holding one. Deliberately structural, like candidates():
+          // chat embeds and inline previews are far shorter, the
+          // sidebar drawer is partial-width, and dialogs that do
+          // match (settings, image viewer) also want the tab bar
+          // gone while they cover the screen. URL is only a bonus
+          // signal, never required.
+          function spaceOpen(){
+            var path=location.pathname||'';
+            if(/\\/(spaces?|artifacts?)(\\/|$)/i.test(path)){return true;}
+            var vw=window.innerWidth, vh=window.innerHeight;
+            function big(el){
+              var cs=getComputedStyle(el);
+              if(cs.display==='none'||cs.visibility==='hidden'){return false;}
+              var r=el.getBoundingClientRect();
+              return r.width>=vw*0.88&&r.height>=vh*0.45
+                &&r.top<=vh*0.35&&r.bottom>=vh*0.72;
+            }
+            var frames=document.querySelectorAll('iframe');
+            for(var i=0;i<frames.length;i++){
+              if(big(frames[i])){return true;}
+            }
+            var overlays=document.querySelectorAll(
+              '[role="dialog"],[aria-modal="true"],'
+              +'[data-testid*="artifact" i],[data-testid*="space" i]');
+            for(var j=0;j<overlays.length;j++){
+              if(big(overlays[j])
+                 &&overlays[j].querySelector('iframe')){return true;}
+            }
+            return false;
+          }
+          function update(){setHidden(keyboardUp()||spaceOpen());}
+          document.addEventListener('focusin',function(){setTimeout(update,50);},true);
+          document.addEventListener('focusout',function(){setTimeout(update,50);},true);
+          if(window.visualViewport){
+            window.visualViewport.addEventListener('resize',update);
+          }
+          window.addEventListener('resize',update);
+          var pending=false;
+          var obs=new MutationObserver(function(){
+            if(pending){return;} pending=true;
+            setTimeout(function(){pending=false;update();},300);
+          });
+          obs.observe(document.documentElement,{childList:true,subtree:true});
+          // A large inline embed can scroll in/out of the spaceOpen
+          // geometry without any DOM change; re-check on scroll.
+          var scrollPending=false;
+          document.addEventListener('scroll',function(){
+            if(scrollPending){return;} scrollPending=true;
+            setTimeout(function(){scrollPending=false;update();},300);
+          },true);
+          // Safety net: never leave the nav hidden if a focus/resize
+          // event was missed when the keyboard went away or the
+          // space closed.
+          setInterval(update,1000);
+        })();
+        """
+        controller.addUserScript(WKUserScript(source: hideNav,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
+        config.userContentController = controller
+
+        webView = WKWebView(frame: .zero, configuration: config)
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        webView.scrollView.keyboardDismissMode = .interactive
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        // Make WKWebView present the same UA as a real Safari tab.
+        webView.customUserAgent = nil
+        webView.configuration.applicationNameForUserAgent = Self.safariUA
+        if #available(iOS 16.4, *) { webView.isInspectable = true }
+
+        webView.scrollView.refreshControl = refreshControl
+        refreshControl.addTarget(self, action: #selector(handleRefresh), for: .valueChanged)
+
+        view.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+
+        progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] web, _ in
+            guard let self else { return }
+            let p = Float(web.estimatedProgress)
+            self.progressBar.setProgress(p, animated: true)
+            self.progressBar.isHidden = p >= 1.0
+        }
+    }
+
+    private func configureChrome() {
+        progressBar.translatesAutoresizingMaskIntoConstraints = false
+        progressBar.progressTintColor = UIColor.systemBlue
+        progressBar.trackTintColor = .clear
+        progressBar.isHidden = true
+        view.addSubview(progressBar)
+        NSLayoutConstraint.activate([
+            progressBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            progressBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            progressBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            progressBar.heightAnchor.constraint(equalToConstant: 2)
+        ])
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardShown(_:)),
+            name: UIResponder.keyboardWillShowNotification, object: nil)
+    }
+
+    // Belt and braces with applicationSupportsShakeToEdit = false:
+    // swallow shake motion events instead of forwarding them.
+    override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        if motion == .motionShake { return }
+        super.motionEnded(motion, with: event)
+    }
+
+    // MARK: - Actions
+
+    private func loadHome() {
+        var request = URLRequest(url: Self.homeURL)
+        request.timeoutInterval = 45
+        webView.load(request)
+    }
+
+    @objc private func handleRefresh() {
+        if webView.url == nil {
+            loadHome()
+        } else {
+            webView.reload()
+        }
+        refreshControl.endRefreshing()
+    }
+
+    @objc private func keyboardShown(_ note: Notification) {
+        // Nothing intrusive: WKWebView handles its own inset. Hook kept for future tuning.
+    }
+
+    private func showError(_ message: String) {
+        guard errorView == nil else { return }
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.backgroundColor = UIColor(white: 0.99, alpha: 1)
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let icon = UIImageView(image: UIImage(systemName: "wifi.exclamationmark"))
+        icon.tintColor = .systemGray2
+        icon.contentMode = .scaleAspectFit
+        icon.heightAnchor.constraint(equalToConstant: 42).isActive = true
+
+        let label = UILabel()
+        label.text = message
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.font = .systemFont(ofSize: 15)
+        label.textColor = .secondaryLabel
+
+        let button = UIButton(type: .system)
+        button.setTitle("Retry", for: .normal)
+        button.titleLabel?.font = .systemFont(ofSize: 17, weight: .semibold)
+        button.addTarget(self, action: #selector(retryTapped), for: .touchUpInside)
+
+        stack.addArrangedSubview(icon)
+        stack.addArrangedSubview(label)
+        stack.addArrangedSubview(button)
+        container.addSubview(stack)
+        view.addSubview(container)
+
+        NSLayoutConstraint.activate([
+            container.topAnchor.constraint(equalTo: view.topAnchor),
+            container.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            container.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 40),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -40)
+        ])
+        errorView = container
+    }
+
+    private func hideError() {
+        errorView?.removeFromSuperview()
+        errorView = nil
+    }
+
+    @objc private func retryTapped() {
+        hideError()
+        loadHome()
+    }
+
+    /// Open the page's usage view. muse.ai web settings has no
+    /// bookmarkable URL -- it is a dialog opened from the menu --
+    /// and the settings list itself has no usage card (verified on
+    /// device); usage sits one level deeper under 通用/General.
+    /// So drive the page UI in a chain: bottom-nav menu -> 设置 ->
+    /// 通用 -> usage/subscription row. Purely additive clicks; if
+    /// any step is not found the user is left on that layer,
+    /// nothing is navigated away.
+    private func openUsageSettings() {
+        let js = """
+        (function(){
+          if(document.activeElement&&document.activeElement.blur){
+            document.activeElement.blur();
+          }
+          function visible(el){
+            var r=el.getBoundingClientRect(), cs=getComputedStyle(el);
+            return r.width>0&&r.height>0&&cs.display!=='none'
+              &&cs.visibility!=='hidden';
+          }
+          function tap(el){
+            var r=el.getBoundingClientRect();
+            var x=r.left+r.width/2, y=r.top+r.height/2;
+            ['pointerdown','mousedown','pointerup','mouseup','click']
+              .forEach(function(type){
+                el.dispatchEvent(new MouseEvent(type,{
+                  bubbles:true,cancelable:true,clientX:x,clientY:y}));
+              });
+          }
+          // Smallest visible element whose own text is exactly `text`.
+          function byText(text){
+            var best=null, bestArea=Infinity;
+            var all=document.body.querySelectorAll('*');
+            for(var i=0;i<all.length;i++){
+              var el=all[i];
+              if(el.children.length>2){continue;}
+              if((el.textContent||'').trim()!==text){continue;}
+              if(!visible(el)){continue;}
+              var r=el.getBoundingClientRect(), area=r.width*r.height;
+              if(area<bestArea){bestArea=area;best=el;}
+            }
+            return best;
+          }
+          function tapRow(texts){
+            for(var i=0;i<texts.length;i++){
+              var row=byText(texts[i]);
+              if(row){
+                tap(row.closest('a,button,[role="button"]')||row);
+                return true;
+              }
+            }
+            return false;
+          }
+          // Poll for a row, tap it when it appears, then run next().
+          // Gives up silently after ~3s, leaving the user on
+          // whatever layer was reached -- never a dead end.
+          function pollTap(texts,next){
+            var tries=0;
+            var timer=setInterval(function(){
+              tries++;
+              if(tapRow(texts)){
+                clearInterval(timer);
+                if(next){setTimeout(next,350);}
+              }else if(tries>=20){
+                clearInterval(timer);
+              }
+            },150);
+          }
+          var usageTexts=['用量','订阅','额度','计划','Usage',
+            'Subscription','Plan','Credits','Billing'];
+          // Settings list has no usage card (verified on device):
+          // it is one level deeper, under 通用/General. Chain:
+          // 设置 -> 通用 -> usage/subscription row, so the user
+          // lands on the usage percentage directly.
+          function afterSettings(){
+            pollTap(['通用','General'],function(){
+              pollTap(usageTexts,null);
+            });
+          }
+          if(tapRow(['设置','Settings'])){
+            setTimeout(afterSettings,350);
+            return 'already-open';
+          }
+          // Bottom tab bar: fixed/absolute, full-width, short, flush
+          // with the viewport bottom, no text input inside. Its last
+          // tappable item is the menu (≡) that opens the sheet holding
+          // 设置. Same structural match as the keyboard-hide script.
+          function menuButton(){
+            var vh=window.innerHeight, vw=window.innerWidth, found=null;
+            var all=document.body.querySelectorAll('*');
+            for(var i=0;i<all.length;i++){
+              var el=all[i], cs=getComputedStyle(el);
+              if(cs.position!=='fixed'&&cs.position!=='absolute'){continue;}
+              if(!visible(el)){continue;}
+              var r=el.getBoundingClientRect();
+              if(r.height<36||r.height>96||r.width<vw*0.8){continue;}
+              if(Math.abs(r.bottom-vh)>4){continue;}
+              if(el.querySelector('textarea,input,[contenteditable]')){continue;}
+              var taps=el.querySelectorAll('a,button,[role="button"],svg');
+              if(taps.length<3){continue;}
+              found=taps[taps.length-1];
+            }
+            return found;
+          }
+          var menu=menuButton();
+          if(!menu){return 'no-menu';}
+          tap(menu.closest('a,button,[role="button"]')||menu);
+          pollTap(['设置','Settings'],afterSettings);
+          return 'menu-tapped';
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func openExternally(_ url: URL) {
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "http" || scheme == "https" {
+            let safari = SFSafariViewController(url: url)
+            safari.preferredControlTintColor = .systemBlue
+            present(safari, animated: true)
+        } else if UIApplication.shared.canOpenURL(url) {
+            UIApplication.shared.open(url)
+        }
+    }
+}
+
+// MARK: - WKNavigationDelegate
+
+extension RootViewController: WKNavigationDelegate {
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        hideError()
+        progressBar.isHidden = true
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleFailure(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleFailure(error)
+    }
+
+    private func handleFailure(_ error: Error) {
+        let ns = error as NSError
+        if ns.code == NSURLErrorCancelled { return }
+        progressBar.isHidden = true
+        showError("Couldn't reach Muse.\nCheck your connection and try again.")
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow); return
+        }
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download); return
+        }
+        let host = (url.host ?? "").lowercased()
+        let isMuse = Self.isMuseHost(host)
+        let isAuthHelper = host.hasSuffix("facebook.com") || host.hasSuffix("fbcdn.net")
+            || host.hasSuffix("instagram.com") || host.hasSuffix("apple.com")
+            || host.hasSuffix("google.com") || host.hasSuffix("gstatic.com")
+        let sourceHost = (navigationAction.sourceFrame.request.url?.host ?? "").lowercased()
+        let sourceIsMuse = Self.isMuseHost(sourceHost)
+
+        let scheme = (url.scheme ?? "").lowercased()
+        // Spaces/artifacts render in iframes that may use blob:/data: URLs
+        // or a non-muse.ai hosting domain. Never bounce those to Safari:
+        // cancelling here is what made every space show 无法加载此空间.
+        if scheme == "blob" || scheme == "data" || scheme == "about" {
+            decisionHandler(.allow); return
+        }
+        if scheme != "http" && scheme != "https" {
+            // tel:/mailto: etc. only leave the app on a real user tap;
+            // programmatic ones are dropped instead of hijacking the UI.
+            if navigationAction.navigationType == .linkActivated {
+                openExternally(url)
+            }
+            decisionHandler(.cancel); return
+        }
+        if isMuse || isAuthHelper || navigationAction.targetFrame != nil {
+            decisionHandler(.allow); return
+        }
+        // New-window navigation to a non-muse host: only a user-tapped
+        // external link goes to Safari. Anything the muse.ai page itself
+        // opens programmatically (spaces, artifact hosts) stays in-app.
+        if sourceIsMuse && navigationAction.navigationType != .linkActivated {
+            decisionHandler(.allow); return
+        }
+        openExternally(url)
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        // Files the web view cannot render (attachments etc.) become downloads.
+        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+    }
+
+    func webView(_ webView: WKWebView,
+                 navigationAction: WKNavigationAction,
+                 didBecome download: WKDownload) {
+        download.delegate = self
+        observeDownloadProgress(download)
+    }
+
+    func webView(_ webView: WKWebView,
+                 navigationResponse: WKNavigationResponse,
+                 didBecome download: WKDownload) {
+        download.delegate = self
+        observeDownloadProgress(download)
+    }
+
+    private func observeDownloadProgress(_ download: WKDownload) {
+        progressBar.isHidden = false
+        progressBar.setProgress(0, animated: false)
+        let key = ObjectIdentifier(download)
+        downloadObservations[key] = download.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] progress, _ in
+            DispatchQueue.main.async {
+                self?.progressBar.setProgress(Float(progress.fractionCompleted), animated: true)
+            }
+        }
+    }
+}
+
+// MARK: - WKDownloadDelegate
+
+extension RootViewController: WKDownloadDelegate {
+
+    func download(_ download: WKDownload,
+                  decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String,
+                  completionHandler: @escaping (URL?) -> Void) {
+        let name = (suggestedFilename as NSString).lastPathComponent
+        let filename = name.isEmpty ? "download" : name
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MuseLiteDownloads", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            completionHandler(nil)
+            return
+        }
+        let destination = dir.appendingPathComponent(filename)
+        downloadDestinations[ObjectIdentifier(download)] = destination
+        completionHandler(destination)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        downloadObservations[key]?.invalidate()
+        downloadObservations[key] = nil
+        progressBar.isHidden = true
+        guard let destination = downloadDestinations.removeValue(forKey: key) else { return }
+        let activity = UIActivityViewController(activityItems: [destination], applicationActivities: nil)
+        if let pop = activity.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 60, width: 1, height: 1)
+        }
+        present(activity, animated: true)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        let key = ObjectIdentifier(download)
+        downloadObservations[key]?.invalidate()
+        downloadObservations[key] = nil
+        downloadDestinations[key] = nil
+        progressBar.isHidden = true
+        let alert = UIAlertController(title: "下载失败",
+                                      message: error.localizedDescription,
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
+    }
+}
+
+// MARK: - WKUIDelegate
+
+extension RootViewController: WKUIDelegate {
+
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            let host = (url.host ?? "").lowercased()
+            let scheme = (url.scheme ?? "").lowercased()
+            let isMuse = Self.isMuseHost(host)
+                || host.hasSuffix("facebook.com") || host.hasSuffix("instagram.com")
+            let sourceHost = (navigationAction.sourceFrame.request.url?.host ?? "").lowercased()
+            let sourceIsMuse = Self.isMuseHost(sourceHost)
+            // Spaces may window.open() a blob:/data: URL or an artifact
+            // hosting domain from the muse.ai page; load those in the
+            // current web view instead of dropping them into Safari.
+            // Only a user-tapped external http(s) link leaves the app.
+            if isMuse || scheme == "blob" || scheme == "data" || scheme == "about"
+                || (sourceIsMuse && navigationAction.navigationType != .linkActivated) {
+                webView.load(navigationAction.request)
+            } else {
+                openExternally(url)
+            }
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+        present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView,
+                 requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo,
+                 type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(.prompt)
+    }
+
+    @available(iOS 18.4, *)
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        // Floating card menu instead of the system action sheet.
+        let menu = AttachMenuView()
+        menu.onSelect = { [weak self] choice in
+            guard let self, let choice else { completionHandler(nil); return }
+            switch choice {
+            case .camera:
+                guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+                    completionHandler(nil); return
+                }
+                let picker = UIImagePickerController()
+                picker.sourceType = .camera
+                let delegate = CameraPickerDelegate { urls in completionHandler(urls) }
+                objc_setAssociatedObject(picker, &cameraPickerKey, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                picker.delegate = delegate
+                self.present(picker, animated: true)
+            case .photos:
+                var config = PHPickerConfiguration(photoLibrary: .shared())
+                config.selectionLimit = parameters.allowsMultipleSelection ? 0 : 1
+                config.filter = .any(of: [.images, .videos])
+                let picker = PHPickerViewController(configuration: config)
+                let delegate = PhotoPickerDelegate { urls in completionHandler(urls) }
+                objc_setAssociatedObject(picker, &photoPickerKey, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                picker.delegate = delegate
+                self.present(picker, animated: true)
+            case .files:
+                // .data covers every file type (incl. .py and other
+                // source/text files that .item left greyed out), and
+                // asCopy hands us a copy inside our own container
+                // instead of a security-scoped in-place URL that
+                // WKWebView cannot read.
+                let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
+                picker.allowsMultipleSelection = parameters.allowsMultipleSelection
+                let delegate = DocumentPickerDelegate { urls in completionHandler(urls) }
+                objc_setAssociatedObject(picker, &documentPickerKey, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                picker.delegate = delegate
+                self.present(picker, animated: true)
+            case .quota:
+                // Not a file pick: cancel the open panel, then open the
+                // page's own Settings (usage/subscription card lives
+                // there). Web settings is a dialog, not a URL, so this
+                // drives the page UI instead of navigating.
+                completionHandler(nil)
+                self.openUsageSettings()
+            }
+        }
+        menu.show(in: view)
+    }
+}
+
+private var documentPickerKey: UInt8 = 0
+
+final class DocumentPickerDelegate: NSObject, UIDocumentPickerDelegate {
+    private let completion: ([URL]?) -> Void
+    init(_ completion: @escaping ([URL]?) -> Void) { self.completion = completion }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        // Copy into our temporary directory (same as the photo
+        // picker) so WKWebView gets plain file URLs it can read;
+        // passing security-scoped URLs through left uploads
+        // silently failing after tapping Open.
+        var copies: [URL] = []
+        for url in urls {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
+            do {
+                try FileManager.default.copyItem(at: url, to: dest)
+                copies.append(dest)
+            } catch {
+                // Fall back to the picked URL itself rather than
+                // dropping the file entirely.
+                copies.append(url)
+            }
+        }
+        completion(copies.isEmpty ? nil : copies)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        completion(nil)
+    }
+}
+
+private var photoPickerKey: UInt8 = 0
+
+final class PhotoPickerDelegate: NSObject, PHPickerViewControllerDelegate {
+    private let completion: ([URL]?) -> Void
+    init(_ completion: @escaping ([URL]?) -> Void) { self.completion = completion }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        guard !results.isEmpty else { completion(nil); return }
+        let group = DispatchGroup()
+        var urls: [URL] = []
+        let lock = NSLock()
+        for result in results {
+            let provider = result.itemProvider
+            guard let typeId = provider.registeredTypeIdentifiers.first else { continue }
+            group.enter()
+            provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, _ in
+                defer { group.leave() }
+                guard let url else { return }
+                let dest = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
+                try? FileManager.default.copyItem(at: url, to: dest)
+                lock.lock(); urls.append(dest); lock.unlock()
+            }
+        }
+        group.notify(queue: .main) { [completion] in
+            completion(urls.isEmpty ? nil : urls)
+        }
+    }
+}
+
+private var cameraPickerKey: UInt8 = 0
+
+final class CameraPickerDelegate: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+    private let completion: ([URL]?) -> Void
+    init(_ completion: @escaping ([URL]?) -> Void) { self.completion = completion }
+
+    func imagePickerController(_ picker: UIImagePickerController,
+                               didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true)
+        guard let image = info[.originalImage] as? UIImage,
+              let data = image.jpegData(compressionQuality: 0.9) else {
+            completion(nil); return
+        }
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IMG_" + UUID().uuidString + ".jpg")
+        do {
+            try data.write(to: dest)
+            completion([dest])
+        } catch {
+            completion(nil)
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true)
+        completion(nil)
+    }
+}
+
+/// Floating attach menu: translucent rounded card anchored
+/// above the bottom-left corner, circular icon + label rows.
+/// Tap outside to dismiss. Uses system materials for dark mode.
+final class AttachMenuView: UIView, UIGestureRecognizerDelegate {
+
+    enum Choice { case camera, photos, files, quota }
+    var onSelect: ((Choice?) -> Void)?
+
+    private let card = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+
+    init() {
+        super.init(frame: .zero)
+        backgroundColor = UIColor.black.withAlphaComponent(0.08)
+        // Dismiss on background tap only. Without the delegate filter this
+        // recognizer also receives taps on the card rows and (with the
+        // default cancelsTouchesInView) swallows their touchUpInside,
+        // so the rows look dead and no picker ever opens.
+        let tap = UITapGestureRecognizer(target: self, action: #selector(backgroundTapped))
+        tap.delegate = self
+        tap.cancelsTouchesInView = false
+        addGestureRecognizer(tap)
+
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.layer.cornerRadius = 28
+        card.layer.cornerCurve = .continuous
+        card.clipsToBounds = true
+        card.layer.shadowColor = UIColor.black.cgColor
+        card.layer.shadowOpacity = 0.12
+        card.layer.shadowRadius = 24
+        card.layer.shadowOffset = CGSize(width: 0, height: 8)
+        addSubview(card)
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.contentView.topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(equalTo: card.contentView.bottomAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: card.contentView.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: card.contentView.trailingAnchor, constant: -10)
+        ])
+
+        stack.addArrangedSubview(makeRow(icon: "camera", title: "摄像头", choice: .camera))
+        stack.addArrangedSubview(makeRow(icon: "photo.on.rectangle", title: "照片", choice: .photos))
+        stack.addArrangedSubview(makeRow(icon: "doc", title: "文件", choice: .files))
+        stack.addArrangedSubview(makeRow(icon: "gauge.with.dots.needle.50percent", title: "额度", choice: .quota))
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func makeRow(icon: String, title: String, choice: Choice) -> UIControl {
+        let row = UIControl()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        row.layer.cornerRadius = 16
+        row.layer.cornerCurve = .continuous
+
+        let circle = UIView()
+        circle.translatesAutoresizingMaskIntoConstraints = false
+        circle.backgroundColor = .secondarySystemFill
+        circle.layer.cornerRadius = 24
+        circle.isUserInteractionEnabled = false
+        row.addSubview(circle)
+
+        let imageView = UIImageView(image: UIImage(systemName: icon))
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        imageView.tintColor = .label
+        imageView.contentMode = .scaleAspectFit
+        imageView.isUserInteractionEnabled = false
+        circle.addSubview(imageView)
+
+        let label = UILabel()
+        label.text = title
+        label.font = .systemFont(ofSize: 19)
+        label.textColor = .label
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.isUserInteractionEnabled = false
+        row.addSubview(label)
+
+        NSLayoutConstraint.activate([
+            circle.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 8),
+            circle.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            circle.widthAnchor.constraint(equalToConstant: 48),
+            circle.heightAnchor.constraint(equalToConstant: 48),
+            imageView.centerXAnchor.constraint(equalTo: circle.centerXAnchor),
+            imageView.centerYAnchor.constraint(equalTo: circle.centerYAnchor),
+            imageView.widthAnchor.constraint(equalToConstant: 22),
+            imageView.heightAnchor.constraint(equalToConstant: 22),
+            label.leadingAnchor.constraint(equalTo: circle.trailingAnchor, constant: 14),
+            label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor, constant: -16)
+        ])
+
+        row.addAction(UIAction { [weak self] _ in self?.finish(choice) }, for: .touchUpInside)
+        row.addAction(UIAction { _ in row.backgroundColor = .tertiarySystemFill }, for: .touchDown)
+        row.addAction(UIAction { _ in row.backgroundColor = .clear },
+                      for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        return row
+    }
+
+    func show(in parent: UIView) {
+        frame = parent.bounds
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        parent.addSubview(self)
+        NSLayoutConstraint.activate([
+            card.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            card.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -96),
+            card.widthAnchor.constraint(equalToConstant: 260)
+        ])
+        alpha = 0
+        card.transform = CGAffineTransform(translationX: 0, y: 12).scaledBy(x: 0.96, y: 0.96)
+        UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
+            self.alpha = 1
+            self.card.transform = .identity
+        }
+    }
+
+    @objc private func backgroundTapped() { finish(nil) }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldReceive touch: UITouch) -> Bool {
+        // Only taps landing directly on the dimmed background dismiss;
+        // taps on the card (and its rows) must reach the row controls.
+        touch.view === self
+    }
+
+    private func finish(_ choice: Choice?) {
+        let callback = onSelect
+        onSelect = nil
+        UIView.animate(withDuration: 0.18, animations: { self.alpha = 0 }) { _ in
+            self.removeFromSuperview()
+            callback?(choice)
+        }
+    }
+}
