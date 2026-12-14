@@ -24,7 +24,13 @@ final class RootViewController: UIViewController {
         let req = frame.value(forKey: "request") as? URLRequest
         return (req?.url?.host ?? "").lowercased()
     }
-    private static let safariUA = "Version/17.0 Mobile/15E148 Safari/604.1"
+    // Full Safari 17 UA, including the OS version token. The stock
+    // WKWebView UA leaks "CPU iPhone OS 16_3", and muse.ai's login
+    // page leaves its Continue button disabled for it (same symptom
+    // in iOS 16.3 Safari); applicationNameForUserAgent only appends
+    // and cannot hide the OS token, so override the whole UA.
+    private static let safariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
+        + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
 
     private var webView: WKWebView!
     private let progressBar = UIProgressView(progressViewStyle: .bar)
@@ -468,8 +474,7 @@ final class RootViewController: UIViewController {
         webView.scrollView.keyboardDismissMode = .interactive
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         // Make WKWebView present the same UA as a real Safari tab.
-        webView.customUserAgent = nil
-        webView.configuration.applicationNameForUserAgent = Self.safariUA
+        webView.customUserAgent = Self.safariUA
         if #available(iOS 16.4, *) { webView.isInspectable = true }
 
         webView.scrollView.refreshControl = refreshControl
