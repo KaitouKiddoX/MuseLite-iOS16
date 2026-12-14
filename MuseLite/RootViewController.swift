@@ -14,6 +14,16 @@ final class RootViewController: UIViewController {
     fileprivate static func isMuseHost(_ host: String) -> Bool {
         host == "muse.ai" || host.hasSuffix(".muse.ai")
     }
+
+    /// WKFrameInfo.request is declared non-optional but is nil on
+    /// iOS 16 for the initial navigation's source frame; bridging
+    /// that nil NSURLRequest to URLRequest traps (EXC_BREAKPOINT in
+    /// URLRequest._unconditionallyBridgeFromObjectiveC). KVC returns
+    /// nil safely instead.
+    fileprivate static func frameHost(_ frame: WKFrameInfo) -> String {
+        let req = frame.value(forKey: "request") as? URLRequest
+        return (req?.url?.host ?? "").lowercased()
+    }
     private static let safariUA = "Version/17.0 Mobile/15E148 Safari/604.1"
 
     private var webView: WKWebView!
@@ -748,7 +758,7 @@ extension RootViewController: WKNavigationDelegate {
         let isAuthHelper = host.hasSuffix("facebook.com") || host.hasSuffix("fbcdn.net")
             || host.hasSuffix("instagram.com") || host.hasSuffix("apple.com")
             || host.hasSuffix("google.com") || host.hasSuffix("gstatic.com")
-        let sourceHost = (navigationAction.sourceFrame.request.url?.host ?? "").lowercased()
+        let sourceHost = Self.frameHost(navigationAction.sourceFrame)
         let sourceIsMuse = Self.isMuseHost(sourceHost)
 
         let scheme = (url.scheme ?? "").lowercased()
@@ -877,7 +887,7 @@ extension RootViewController: WKUIDelegate {
             let scheme = (url.scheme ?? "").lowercased()
             let isMuse = Self.isMuseHost(host)
                 || host.hasSuffix("facebook.com") || host.hasSuffix("instagram.com")
-            let sourceHost = (navigationAction.sourceFrame.request.url?.host ?? "").lowercased()
+            let sourceHost = Self.frameHost(navigationAction.sourceFrame)
             let sourceIsMuse = Self.isMuseHost(sourceHost)
             // Spaces may window.open() a blob:/data: URL or an artifact
             // hosting domain from the muse.ai page; load those in the
