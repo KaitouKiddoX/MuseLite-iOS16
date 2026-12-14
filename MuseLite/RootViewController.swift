@@ -59,6 +59,77 @@ final class RootViewController: UIViewController {
         config.mediaTypesRequiringUserActionForPlayback = []
 
         let controller = WKUserContentController()
+        // iOS 16 WebKit compat for muse.ai: the login page's Continue
+        // button stays disabled on iOS 16.3 even with a spoofed UA, so
+        // its JS is likely dying on a newer API. Polyfill the common
+        // post-16.3 additions before page scripts run, surface any JS
+        // error in a banner for diagnosis, and force-enable the
+        // Continue button once an email-like value is present.
+        let compat = """
+        (function(){
+          if(window.__mlCompat){return;} window.__mlCompat=1;
+          function show(msg){try{
+            var d=document.getElementById('ml-diag');
+            if(!d){d=document.createElement('div');d.id='ml-diag';
+              d.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483647;background:#b00020;color:#fff;font:12px monospace;padding:8px;border-radius:8px;white-space:pre-wrap;word-break:break-all;max-height:40vh;overflow:auto';
+              (document.body||document.documentElement).appendChild(d);}
+            if(d.textContent.indexOf(msg)<0){d.textContent+=msg+'\\n';}
+          }catch(e){}}
+          window.addEventListener('error',function(e){
+            show('ERR: '+(e.message||e.type)+' @'+(e.filename||'')+':'+(e.lineno||''));
+          },true);
+          window.addEventListener('unhandledrejection',function(e){
+            show('REJ: '+((e.reason&&e.reason.message)||e.reason));
+          });
+          if(!Promise.withResolvers){Promise.withResolvers=function(){
+            var resolve,reject;var promise=new Promise(function(res,rej){resolve=res;reject=rej;});
+            return{promise:promise,resolve:resolve,reject:reject};};}
+          if(!Object.groupBy){Object.groupBy=function(items,fn){
+            var out={};var i=0;for(var v of items){var k=fn(v,i++);(out[k]=out[k]||[]).push(v);}return out;};}
+          if(!Map.groupBy){Map.groupBy=function(items,fn){
+            var out=new Map();var i=0;for(var v of items){var k=fn(v,i++);
+            if(!out.has(k)){out.set(k,[]);}out.get(k).push(v);}return out;};}
+          var AP=Array.prototype;
+          if(!AP.toSorted){AP.toSorted=function(fn){return this.slice().sort(fn);};}
+          if(!AP.toReversed){AP.toReversed=function(){return this.slice().reverse();};}
+          if(!AP.toSpliced){AP.toSpliced=function(){var a=this.slice();
+            a.splice.apply(a,arguments);return a;};}
+          if(!AP.with){AP.with=function(i,v){var a=this.slice();
+            a[i<0?a.length+i:i]=v;return a;};}
+          if(!AP.findLast){AP.findLast=function(fn){for(var i=this.length-1;i>=0;i--){
+            if(fn(this[i],i,this)){return this[i];}}return undefined;};}
+          if(!AP.findLastIndex){AP.findLastIndex=function(fn){
+            for(var i=this.length-1;i>=0;i--){if(fn(this[i],i,this)){return i;}}return -1;};}
+          var SP=String.prototype;
+          if(!SP.isWellFormed){SP.isWellFormed=function(){return true;};}
+          if(!SP.toWellFormed){SP.toWellFormed=function(){return String(this);};}
+          if(!Array.fromAsync){Array.fromAsync=async function(src,fn){
+            var out=[];for await(var v of src){out.push(fn?fn(v,out.length):v);}return out;};}
+          var SetP=Set.prototype;
+          if(!SetP.union){SetP.union=function(o){var s=new Set(this);
+            for(var v of o){s.add(v);}return s;};}
+          if(!SetP.intersection){SetP.intersection=function(o){var s=new Set();
+            for(var v of this){if(o.has(v)){s.add(v);}}return s;};}
+          if(!SetP.difference){SetP.difference=function(o){var s=new Set();
+            for(var v of this){if(!o.has(v)){s.add(v);}}return s;};}
+          if(!window.structuredClone){window.structuredClone=function(v){
+            return v===undefined?undefined:JSON.parse(JSON.stringify(v));};}
+          setInterval(function(){try{
+            var inp=document.querySelector('input[type="email"],input[autocomplete="email"],input[name*="mail" i]');
+            var ok=inp&&/@/.test(inp.value||'');
+            if(!ok){return;}
+            document.querySelectorAll('button,[role="button"]').forEach(function(b){
+              if(/继续|Continue/.test(b.textContent||'')){
+                b.disabled=false;b.removeAttribute('disabled');
+                b.setAttribute('aria-disabled','false');
+                b.style.opacity='1';b.style.pointerEvents='auto';
+              }});
+          }catch(e){}},500);
+        })();
+        """
+        controller.addUserScript(WKUserScript(source: compat,
+                                              injectionTime: .atDocumentStart,
+                                              forMainFrameOnly: false))
         let meta = "var m=document.querySelector('meta[name=viewport]');"
             + "if(m){m.setAttribute('content','width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover');}"
         controller.addUserScript(WKUserScript(source: meta,
